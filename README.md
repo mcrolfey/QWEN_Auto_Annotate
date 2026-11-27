@@ -32,6 +32,7 @@ Check the boxes look sensible, then drop `--dry-run --limit 3`.
 | `--max-side` | 1024 | image resize before sending |
 | `--coords` | `norm1000` | box format the model replies in (`pixel` for Qwen2.5-VL) |
 | `--overwrite` | off | re-annotate images that already have shapes |
+| `--reasoning` | `none` | thinking effort; `none` is much faster |
 | `--url` | `http://localhost:1234/v1` | server address |
 
 If boxes come out shifted or scaled, try `--coords pixel`. More shots usually

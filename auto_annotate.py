@@ -136,12 +136,17 @@ def pick_model(base_url: str, wanted: str | None) -> str:
 
 
 def ask(base_url: str, model: str, messages: list[dict], temperature: float,
-        timeout: int) -> str:
-    r = requests.post(f"{base_url}/chat/completions", timeout=timeout, json={
-        "model": model, "messages": messages, "temperature": temperature,
-        "max_tokens": 4096, "stream": False})
+        timeout: int, reasoning: str = "none") -> str:
+    body = {"model": model, "messages": messages, "temperature": temperature,
+            "max_tokens": 4096, "stream": False}
+    if reasoning != "default":
+        body["reasoning_effort"] = reasoning  # "none" switches Qwen3.5 thinking off
+    r = requests.post(f"{base_url}/chat/completions", timeout=timeout, json=body)
     r.raise_for_status()
-    return r.json()["choices"][0]["message"]["content"] or ""
+    choice = r.json()["choices"][0]
+    if choice.get("finish_reason") == "length":
+        print("   warning: reply cut off at max_tokens (thinking too long?)")
+    return choice["message"].get("content") or ""
 
 
 def parse_boxes(text: str) -> list[dict]:
@@ -213,6 +218,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-side", type=int, default=1024, help="resize images to this longest side")
     ap.add_argument("--coords", choices=["norm1000", "pixel"], default="norm1000",
                     help="how the model's boxes are expressed (Qwen3+/3.5 use norm1000)")
+    ap.add_argument("--reasoning", default="none",
+                    choices=["none", "low", "medium", "high", "default"],
+                    help="model thinking effort; 'none' is fastest (default)")
     ap.add_argument("--temperature", type=float, default=0.1)
     ap.add_argument("--timeout", type=int, default=600, help="seconds per request")
     ap.add_argument("--limit", type=int, help="annotate at most N images")
@@ -252,7 +260,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             reply = ask(a.url.rstrip("/"), model,
                         build_messages(img, examples, labels, a.hint, a.max_side),
-                        a.temperature, a.timeout)
+                        a.temperature, a.timeout, a.reasoning)
         except Exception as e:  # noqa: BLE001
             failed += 1
             print(f"[{n}/{len(todo)}] {img.name}: request failed: {e}")
