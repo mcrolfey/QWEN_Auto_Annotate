@@ -57,6 +57,9 @@ python auto_annotate.py C:\dataset\images\train --format yolo
 | `--format` | `auto` | `labelme`, `yolo`, or auto-detect |
 | `--mode` | `fill` | `fill` unlabelled images, `add` missed objects to labelled ones, or `all` |
 | `--labels-dir` | see above | YOLO `.txt` folder |
+| `--only-labels` | | add mode: only go over images that already have one of these labels |
+| `--same-labels` | off | add mode: new boxes only use labels already on that image |
+| `--shot-min-boxes` | 1 | only images with at least this many boxes are used as examples |
 | `--dup-iou` | 0.5 | add mode: drop new boxes overlapping an existing one this much |
 | `--model` | first Qwen VL model loaded | LM Studio model id |
 | `--labels` | all known labels | comma-separated labels to detect |
@@ -68,8 +71,49 @@ python auto_annotate.py C:\dataset\images\train --format yolo
 | `--overwrite` | off | discard existing boxes and re-annotate everything |
 | `--url` | `http://localhost:1234/v1` | server address |
 
+### Adding missed objects to one class group
+
+For example, to add unannotated fibres to the asbestos microscope images only,
+keeping each image's own fibre type and using well-annotated images as examples:
+
+```powershell
+python auto_annotate.py C:\dataset\images --format yolo --mode add `
+    --only-labels A-AM,A-CF,A-COF,A-CP,A-CRO --same-labels --shot-min-boxes 5
+```
+
+Run it on a copy of the dataset: added boxes are appended to the label files.
+
 An empty annotation file (no boxes) counts as unlabelled and is filled in.
 
 If boxes come out shifted or scaled, try `--coords pixel`. More shots usually
 help accuracy but cost context and time; raise LM Studio's context length if
 requests fail with several shots.
+
+## On a supercomputer (vLLM, Slurm)
+
+`slurm/annotate_vllm.sh` serves the model with [vLLM](https://docs.vllm.ai) on a
+GPU node and runs the annotator against it with `--workers 16` parallel requests.
+It copies `SRC` to `DST` (`<SRC>_autoannotate`) if the copy doesn't exist yet and
+writes only to the copy. Previews go to `DST/preview/`, and finished images are
+listed in `DST/annotated.txt`, so a job that hits its time limit can be resubmitted.
+
+One-off setup on the login node:
+
+```bash
+python -m venv /fred/oz460/$USER/vllm-venv
+source /fred/oz460/$USER/vllm-venv/bin/activate
+pip install -U vllm requests pillow
+HF_HOME=/fred/oz460/$USER/asbestos-vlm/hf_cache huggingface-cli download Qwen/Qwen3.5-9B
+```
+
+Run (from the repository root):
+
+```bash
+mkdir -p logs
+sbatch --export=ALL,LIMIT=20 slurm/annotate_vllm.sh   # trial: check DST/preview
+sbatch slurm/annotate_vllm.sh                          # the rest
+```
+
+Settings are environment variables at the top of the script (`SRC`, `DST`,
+`MODEL`, `VENV`, `MODULES`, `WORKERS`, `ONLY_LABELS`, `HINT`, ...). Other options
+are passed through, e.g. `sbatch slurm/annotate_vllm.sh --shots 1`.

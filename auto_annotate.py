@@ -28,10 +28,12 @@ import json
 import random
 import re
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import requests
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageOps
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 
@@ -291,17 +293,19 @@ def pick_model(base_url: str, wanted: str | None) -> str:
 
 
 def ask(base_url: str, model: str, messages: list[dict], temperature: float,
-        timeout: int, reasoning: str = "none") -> str:
+        timeout: int, reasoning: str = "none",
+        max_tokens: int = 4096) -> tuple[str, bool]:
     body = {"model": model, "messages": messages, "temperature": temperature,
-            "max_tokens": 4096, "stream": False}
+            "max_tokens": max_tokens, "stream": False}
     if reasoning != "default":
         body["reasoning_effort"] = reasoning  # "none" switches Qwen3.5 thinking off
+        # vLLM / SGLang: switch thinking off through the chat template
+        body["chat_template_kwargs"] = {"enable_thinking": reasoning != "none"}
     r = requests.post(f"{base_url}/chat/completions", timeout=timeout, json=body)
     r.raise_for_status()
     choice = r.json()["choices"][0]
-    if choice.get("finish_reason") == "length":
-        print("   warning: reply cut off at max_tokens (thinking too long?)")
-    return choice["message"].get("content") or ""
+    truncated = choice.get("finish_reason") == "length"
+    return choice["message"].get("content") or "", truncated
 
 
 def parse_boxes(text: str) -> list[dict]:
@@ -358,6 +362,18 @@ def drop_duplicates(new: list[Box], existing: list[Box], thr: float) -> list[Box
     return kept
 
 
+def save_preview(im: Image.Image, old: list[Box], new: list[Box], out: Path) -> None:
+    im = im.copy()
+    im.thumbnail((1600, 1600))
+    d, w, h = ImageDraw.Draw(im), im.width, im.height
+    lw = max(2, w // 400)
+    for boxes, col in ((old, (0, 200, 0)), (new, (255, 0, 0))):
+        for lab, x1, y1, x2, y2 in boxes:
+            d.rectangle([x1 * w, y1 * h, x2 * w, y2 * h], outline=col, width=lw)
+            d.text((x1 * w + 3, y1 * h + 2), lab, fill=col)
+    im.save(out, quality=85)
+
+
 # --------------------------------------------------------------------------- main
 def make_store(a) -> LabelMeStore | YoloStore:
     fmt = a.format
@@ -399,6 +415,30 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mode", choices=["fill", "add", "all"], default="fill",
                     help="fill: unlabelled images; add: add missed objects to labelled "
                          "images; all: both")
+    ap.add_argument("--only-labels",
+                    help="comma-separated labels: only go over labelled images that already "
+                         "have a box with one of these labels (e.g. skip negative classes)")
+    ap.add_argument("--same-labels", action="store_true",
+                    help="in add mode, new boxes may only use labels already on that image "
+                         "(keeps one material type per image)")
+    ap.add_argument("--shot-min-boxes", type=int, default=1,
+                    help="only use labelled images with at least this many boxes as "
+                         "few-shot examples (well-annotated examples)")
+    ap.add_argument("--max-new", type=int, default=0,
+                    help="skip an image (write nothing) if the model proposes more than this "
+                         "many new boxes - usually a repetition loop (0 = no limit)")
+    ap.add_argument("--keep-truncated", action="store_true",
+                    help="use replies cut off at max_tokens (default: discard them, they are "
+                         "usually repetition loops)")
+    ap.add_argument("--preview", type=Path,
+                    help="save a JPEG per processed image with existing boxes (green) and "
+                         "new boxes (red) drawn, for checking")
+    ap.add_argument("--max-tokens", type=int, default=4096, help="reply length limit")
+    ap.add_argument("--done-list", type=Path,
+                    help="file listing finished images: they are skipped, and each image is "
+                         "added when done, so an interrupted run can be restarted safely")
+    ap.add_argument("--workers", type=int, default=1,
+                    help="requests sent at once (raise for vLLM; keep 1 for LM Studio)")
     ap.add_argument("--dup-iou", type=float, default=0.5,
                     help="in add mode, drop new boxes overlapping an existing one this much")
     ap.add_argument("--url", default="http://localhost:1234/v1", help="LM Studio server URL")
@@ -445,13 +485,19 @@ def main(argv: list[str] | None = None) -> int:
         if a.mode in ("fill", "all"):
             jobs += [(i, False) for i in unlabelled]
         if a.mode in ("add", "all"):
-            jobs += [(i, True) for i in labelled]
+            only = {l.strip().lower() for l in (a.only_labels or "").split(",") if l.strip()}
+            jobs += [(i, True) for i in labelled
+                     if not only or any(b[0].lower() in only for b in existing[i])]
 
     print(f"format: {store.name}"
           + (f" (labels in {store.labels_dir})" if isinstance(store, YoloStore) else ""))
     print(f"{len(images)} images, {len(labelled)} labelled, {len(jobs)} to process "
           f"(mode {'overwrite' if a.overwrite else a.mode})")
     print(f"labels: {labels}")
+    if a.done_list and a.done_list.exists():
+        done = set(a.done_list.read_text(encoding="utf-8").splitlines()) - {""}
+        jobs = [j for j in jobs if j[0].name not in done]
+        print(f"{len(done)} images already done ({a.done_list}), {len(jobs)} left")
     if a.limit:
         jobs = jobs[:a.limit]
     if not jobs:
@@ -459,35 +505,66 @@ def main(argv: list[str] | None = None) -> int:
 
     model = pick_model(a.url.rstrip("/"), a.model)
     print(f"model: {model}")
-    rng = random.Random(a.seed)
-    failed = added = 0
-    for n, (img, add) in enumerate(jobs, 1):
-        pool = [e for e in labelled if e != img]
-        examples = [(e, existing[e]) for e in rng.sample(pool, min(a.shots, len(pool)))]
+    shot_pool = [i for i in labelled if len(existing[i]) >= a.shot_min_boxes] or labelled
+    print(f"few-shot pool: {len(shot_pool)} images with >= {a.shot_min_boxes} boxes")
+    if a.preview:
+        a.preview.mkdir(parents=True, exist_ok=True)
+    lock = threading.Lock()
+    stats = {"added": 0, "skipped": 0, "failed": 0}
+
+    def log(msg: str, finished: str = "", **inc: int) -> None:
+        with lock:
+            if finished and a.done_list and not a.dry_run:
+                with a.done_list.open("a", encoding="utf-8") as f:
+                    f.write(finished + "\n")
+            for k, v in inc.items():
+                stats[k] += v
+            print(msg, flush=True)
+
+    def process(n: int, img: Path, add: bool) -> None:
+        rng = random.Random(f"{a.seed}:{img.name}")
         old = existing[img] or []
+        allowed = labels
+        if add and a.same_labels:
+            allowed = [l for l in labels if any(b[0] == l for b in old)] or labels
+        pool = [e for e in shot_pool if e != img]
+        if allowed is not labels:  # show examples of the same material
+            pool = [e for e in pool if any(b[0] in allowed for b in existing[e])] or pool
+        examples = [(e, existing[e]) for e in rng.sample(pool, min(a.shots, len(pool)))]
         try:
-            reply = ask(a.url.rstrip("/"), model,
-                        build_messages(img, examples, labels, a.hint, a.max_side,
-                                       old if add else None),
-                        a.temperature, a.timeout, a.reasoning)
+            reply, truncated = ask(a.url.rstrip("/"), model,
+                                   build_messages(img, examples, allowed, a.hint, a.max_side,
+                                                  old if add else None),
+                                   a.temperature, a.timeout, a.reasoning, a.max_tokens)
         except Exception as e:  # noqa: BLE001
-            failed += 1
-            print(f"[{n}/{len(jobs)}] {img.name}: request failed: {e}")
-            continue
+            log(f"[{n}/{len(jobs)}] {img.name}: request failed: {e}", failed=1)
+            return
+        if truncated and not a.keep_truncated:
+            log(f"[{n}/{len(jobs)}] {img.name}: skipped, reply cut off (repetition loop?)",
+                finished=img.name, skipped=1)
+            return
         im = open_image(img)
-        boxes = to_boxes(parse_boxes(reply), im.width, im.height, labels, a.coords, a.max_side)
+        boxes = to_boxes(parse_boxes(reply), im.width, im.height, allowed, a.coords, a.max_side)
         boxes = drop_duplicates(boxes, old if add else [], a.dup_iou)
-        added += len(boxes)
+        if a.max_new and len(boxes) > a.max_new:
+            log(f"[{n}/{len(jobs)}] {img.name}: skipped, {len(boxes)} new boxes > --max-new",
+                finished=img.name, skipped=1)
+            return
+        if a.preview:
+            save_preview(im, old if add else [], boxes, a.preview / (img.stem + ".jpg"))
+        if not a.dry_run and (boxes or not add):
+            with lock:  # classes.txt may be rewritten
+                store.save(img, boxes, im.width, im.height, append=add)
         what = f"+{len(boxes)} new boxes (had {len(old)})" if add else f"{len(boxes)} boxes"
-        print(f"[{n}/{len(jobs)}] {img.name}: {what}")
-        if a.dry_run:
-            print("   reply:", reply.strip()[:500])
-        elif add:
-            if boxes:
-                store.save(img, boxes, im.width, im.height, append=True)
-        else:
-            store.save(img, boxes, im.width, im.height, append=False)
-    print(f"done: {added} boxes {'proposed' if a.dry_run else 'written'}, {failed} failed")
+        log(f"[{n}/{len(jobs)}] {img.name}: {what}"
+            + (f"\n   reply: {reply.strip()[:500]}" if a.dry_run else ""),
+            finished=img.name, added=len(boxes))
+
+    with ThreadPoolExecutor(max_workers=max(1, a.workers)) as ex:
+        list(ex.map(lambda t: process(t[0], *t[1]), enumerate(jobs, 1)))
+    added, skipped, failed = stats["added"], stats["skipped"], stats["failed"]
+    print(f"done: {added} boxes {'proposed' if a.dry_run else 'written'}, "
+          f"{skipped} images skipped, {failed} failed")
     return 1 if failed else 0
 
 
