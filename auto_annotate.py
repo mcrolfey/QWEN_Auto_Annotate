@@ -294,9 +294,12 @@ def pick_model(base_url: str, wanted: str | None) -> str:
 
 def ask(base_url: str, model: str, messages: list[dict], temperature: float,
         timeout: int, reasoning: str = "none",
-        max_tokens: int = 4096) -> tuple[str, bool]:
+        max_tokens: int = 4096, repeat_penalty: float = 0.0) -> tuple[str, bool]:
     body = {"model": model, "messages": messages, "temperature": temperature,
             "max_tokens": max_tokens, "stream": False}
+    if repeat_penalty:
+        body["repeat_penalty"] = repeat_penalty      # LM Studio / llama.cpp
+        body["repetition_penalty"] = repeat_penalty  # vLLM
     if reasoning != "default":
         body["reasoning_effort"] = reasoning  # "none" switches Qwen3.5 thinking off
         # vLLM / SGLang: switch thinking off through the chat template
@@ -354,20 +357,35 @@ def to_boxes(items: list[dict], w: int, h: int, labels: list[str], coords: str,
     return out
 
 
-def drop_duplicates(new: list[Box], existing: list[Box], thr: float) -> list[Box]:
+def overlap(a: Box, b: Box) -> float:
+    """Intersection over the smaller box: 1.0 when one box lies inside the other."""
+    ix = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    iy = max(0.0, min(a[4], b[4]) - max(a[2], b[2]))
+    small = min((a[3] - a[1]) * (a[4] - a[2]), (b[3] - b[1]) * (b[4] - b[2]))
+    return ix * iy / small if small > 0 else 0.0
+
+
+def drop_duplicates(new: list[Box], existing: list[Box], thr: float,
+                    contain_thr: float = 1.1, max_area: float = 1.0) -> list[Box]:
+    """Drop new boxes that repeat an existing/kept box (IoU >= thr, or overlap of the
+    smaller box >= contain_thr, e.g. a loose box around an annotated fibre) and boxes
+    covering more than max_area of the image."""
     kept: list[Box] = []
     for b in new:
-        if all(iou(b, e) < thr for e in existing + kept):
+        if (b[3] - b[1]) * (b[4] - b[2]) > max_area:
+            continue
+        if all(iou(b, e) < thr and overlap(b, e) < contain_thr for e in existing + kept):
             kept.append(b)
     return kept
 
 
-def save_preview(im: Image.Image, old: list[Box], new: list[Box], out: Path) -> None:
+def save_preview(im: Image.Image, old: list[Box], new: list[Box], out: Path,
+                 new_colour: tuple = (255, 0, 0)) -> None:
     im = im.copy()
     im.thumbnail((1600, 1600))
     d, w, h = ImageDraw.Draw(im), im.width, im.height
     lw = max(2, w // 400)
-    for boxes, col in ((old, (0, 200, 0)), (new, (255, 0, 0))):
+    for boxes, col in ((old, (0, 200, 0)), (new, new_colour)):
         for lab, x1, y1, x2, y2 in boxes:
             d.rectangle([x1 * w, y1 * h, x2 * w, y2 * h], outline=col, width=lw)
             d.text((x1 * w + 3, y1 * h + 2), lab, fill=col)
@@ -437,6 +455,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--done-list", type=Path,
                     help="file listing finished images: they are skipped, and each image is "
                          "added when done, so an interrupted run can be restarted safely")
+    ap.add_argument("--add-prompt", choices=["list", "fresh"], default="list",
+                    help="add mode: 'list' shows the model the existing boxes and asks for "
+                         "missed ones; 'fresh' asks for every object and keeps the boxes that "
+                         "don't overlap an existing one (often better: models tend to repeat "
+                         "the listed boxes)")
+    ap.add_argument("--repeat-penalty", type=float, default=0.0,
+                    help="repetition penalty sent to the server (e.g. 1.1; 0 = off)")
+    ap.add_argument("--dup-contain", type=float, default=0.6,
+                    help="also drop a new box if this much of the smaller of it and an "
+                         "existing box overlaps the other (catches loose re-boxes)")
+    ap.add_argument("--max-area", type=float, default=0.15,
+                    help="drop new boxes covering more than this fraction of the image")
     ap.add_argument("--workers", type=int, default=1,
                     help="requests sent at once (raise for vLLM; keep 1 for LM Studio)")
     ap.add_argument("--dup-iou", type=float, default=0.5,
@@ -534,19 +564,28 @@ def main(argv: list[str] | None = None) -> int:
         try:
             reply, truncated = ask(a.url.rstrip("/"), model,
                                    build_messages(img, examples, allowed, a.hint, a.max_side,
-                                                  old if add else None),
-                                   a.temperature, a.timeout, a.reasoning, a.max_tokens)
+                                                  old if add and a.add_prompt == "list"
+                                                  else None),
+                                   a.temperature, a.timeout, a.reasoning, a.max_tokens,
+                                   a.repeat_penalty)
         except Exception as e:  # noqa: BLE001
             log(f"[{n}/{len(jobs)}] {img.name}: request failed: {e}", failed=1)
             return
+        im = open_image(img)
+        boxes = to_boxes(parse_boxes(reply), im.width, im.height, allowed, a.coords, a.max_side)
+        boxes = drop_duplicates(boxes, old if add else [], a.dup_iou, a.dup_contain,
+                                a.max_area)
         if truncated and not a.keep_truncated:
+            if a.preview:
+                save_preview(im, old if add else [], boxes,
+                             a.preview / (img.stem + "_skipped.jpg"), (255, 140, 0))
             log(f"[{n}/{len(jobs)}] {img.name}: skipped, reply cut off (repetition loop?)",
                 finished=img.name, skipped=1)
             return
-        im = open_image(img)
-        boxes = to_boxes(parse_boxes(reply), im.width, im.height, allowed, a.coords, a.max_side)
-        boxes = drop_duplicates(boxes, old if add else [], a.dup_iou)
         if a.max_new and len(boxes) > a.max_new:
+            if a.preview:
+                save_preview(im, old if add else [], boxes,
+                             a.preview / (img.stem + "_skipped.jpg"), (255, 140, 0))
             log(f"[{n}/{len(jobs)}] {img.name}: skipped, {len(boxes)} new boxes > --max-new",
                 finished=img.name, skipped=1)
             return
