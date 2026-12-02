@@ -60,7 +60,15 @@ python auto_annotate.py C:\dataset\images\train --format yolo
 | `--only-labels` | | add mode: only go over images that already have one of these labels |
 | `--same-labels` | off | add mode: new boxes only use labels already on that image |
 | `--shot-min-boxes` | 1 | only images with at least this many boxes are used as examples |
+| `--add-prompt` | `list` | add mode: `fresh` asks for every object and keeps the non-overlapping ones |
 | `--dup-iou` | 0.5 | add mode: drop new boxes overlapping an existing one this much |
+| `--dup-contain` | 0.6 | also drop new boxes mostly inside or around an existing one |
+| `--max-area` | 0.15 | drop new boxes larger than this fraction of the image |
+| `--repeat-penalty` | 0 | repetition penalty (e.g. 1.1) against looping replies |
+| `--max-tokens` / `--max-new` | 4096 / 0 | cut-off replies are discarded; images with more new boxes are skipped |
+| `--preview` | | save images with existing (green), new (red) and skipped (orange) boxes |
+| `--workers` | 1 | parallel requests (for vLLM) |
+| `--done-list` | | skip images listed in this file; makes runs restartable |
 | `--model` | first Qwen VL model loaded | LM Studio model id |
 | `--labels` | all known labels | comma-separated labels to detect |
 | `--hint` | | extra domain instructions for the prompt |
@@ -103,7 +111,7 @@ One-off setup on the login node:
 python -m venv /fred/oz460/$USER/vllm-venv
 source /fred/oz460/$USER/vllm-venv/bin/activate
 pip install -U vllm requests pillow
-HF_HOME=/fred/oz460/$USER/asbestos-vlm/hf_cache huggingface-cli download Qwen/Qwen3.5-9B
+HF_HOME=/fred/oz460/$USER/asbestos-vlm/hf_cache huggingface-cli download Qwen/Qwen3.5-27B
 ```
 
 Run (from the repository root):
@@ -115,5 +123,5 @@ sbatch slurm/annotate_vllm.sh                          # the rest
 ```
 
 Settings are environment variables at the top of the script (`SRC`, `DST`,
-`MODEL`, `VENV`, `MODULES`, `WORKERS`, `ONLY_LABELS`, `HINT`, ...). Other options
+`MODEL` (default Qwen3.5-27B, ~56 GB: an 80 GB GPU, or `GPUS=2` with `--gres=gpu:2`), `VENV`, `MODULES`, `WORKERS`, `ONLY_LABELS`, `HINT`, ...). Other options
 are passed through, e.g. `sbatch slurm/annotate_vllm.sh --shots 1`.

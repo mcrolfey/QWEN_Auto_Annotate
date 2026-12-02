@@ -23,13 +23,14 @@ set -euo pipefail
 
 : "${SRC:=/fred/oz460/combinedImgs}"                # contains images/ and labels/
 : "${DST:=${SRC}_autoannotate}"                    # the copy that gets the new boxes
-: "${MODEL:=Qwen/Qwen3.5-9B}"
+: "${MODEL:=Qwen/Qwen3.5-27B}"                     # 9B localises fibres poorly
+: "${GPUS:=1}"                                       # >1: also sbatch --gres=gpu:N
 : "${VENV:=/fred/oz460/${USER}/vllm-venv}"
 : "${MODULES=python/3.10 cuda/12.1}"
 : "${HF_HOME:=/fred/oz460/${USER}/asbestos-vlm/hf_cache}"
 : "${PORT:=8000}"
 : "${WORKERS:=16}"                                  # parallel requests (vLLM batches them)
-: "${MAX_LEN:=32768}"
+: "${MAX_LEN:=16384}"
 : "${LIMIT:=}"
 : "${MODE:=add}"
 : "${ONLY_LABELS:=A-AM,A-CF,A-COF,A-CP,A-CRO}"
@@ -53,7 +54,8 @@ echo "images: $(ls "${DST}/images" | wc -l)  labels: $(ls "${DST}/labels" | wc -
 
 # ---- model server
 vllm serve "${MODEL}" --port "${PORT}" --served-model-name qwen \
-    --max-model-len "${MAX_LEN}" --gpu-memory-utilization 0.90 \
+    --max-model-len "${MAX_LEN}" --gpu-memory-utilization 0.92 \
+    --tensor-parallel-size "${GPUS}" \
     --limit-mm-per-prompt '{"image": 4}' > "logs/vllm-${SLURM_JOB_ID:-local}.log" 2>&1 &
 VLLM_PID=$!
 trap 'kill ${VLLM_PID} 2>/dev/null || true' EXIT
@@ -69,6 +71,7 @@ curl -sf "http://localhost:${PORT}/v1/models" >/dev/null || { echo "vLLM not rea
 python auto_annotate.py "${DST}/images" --format yolo --labels-dir "${DST}/labels" \
     --url "http://localhost:${PORT}/v1" --model qwen --workers "${WORKERS}" \
     --mode "${MODE}" --only-labels "${ONLY_LABELS}" --same-labels --shot-min-boxes 5 \
+    --add-prompt fresh --shots 1 --repeat-penalty 1.1 \
     --max-tokens 1500 --max-new 15 --hint "${HINT}" \
     --preview "${DST}/preview" --done-list "${DST}/annotated.txt" \
     ${LIMIT:+--limit ${LIMIT}} "$@"
